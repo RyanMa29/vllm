@@ -15,9 +15,6 @@ from vllm.utils.flashinfer import has_flashinfer
 if HAS_TRITON:
     from vllm.v1.sample.ops.topk_topp_triton import (
         _topk_topp,
-        _topp_split_mask,
-        _topp_split_stats,
-        _topp_split_step,
         apply_top_k_top_p_triton,
     )
 
@@ -28,10 +25,6 @@ def register_top_k_top_p_warmups() -> None:
     """Register every native accelerator sampling kernel used at runtime."""
     if HAS_TRITON:
         _topk_topp.register_warmup()
-        if current_platform.is_cuda_alike():
-            _topp_split_stats.register_warmup()
-            _topp_split_step.register_warmup()
-            _topp_split_mask.register_warmup()
 
 
 def _flashinfer_jit_unsupported_reason(capability: DeviceCapability) -> str | None:
@@ -203,16 +196,13 @@ def apply_top_k_top_p(
 ) -> torch.Tensor:
     """Apply top-k and/or top-p masking to logits.
 
-    has_topp_only_rows must be True if any row has p < 1 and
-    k >= logits.shape[-1] (no active top-k).
+    has_topp_only_rows is retained for caller compatibility.
     """
     if p is None and k is None:
         return logits
 
     if HAS_TRITON:
-        return apply_top_k_top_p_triton(
-            logits, k, p, has_topp_only_rows=has_topp_only_rows
-        )
+        return apply_top_k_top_p_triton(logits, k, p)
 
     if current_platform.is_cpu() and current_platform.get_cpu_architecture() in (
         CpuArchEnum.ARM,

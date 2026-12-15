@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""XPU top-k/top-p filter retained from before vLLM #66792.
+"""Combined Top-K and Top-P Triton kernels.
 
 Based on the paper "Qrita: High-performance Top-k and Top-p Algorithm for GPUs
 using Pivot-based Truncation and Selection" By Park et al.
@@ -26,7 +26,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.platform_utils import num_compute_units
 
-_TRITON_TABLE_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_TRITON_TABLE_CACHE: dict[tuple[torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 _TRITON_BUFFER_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
 
 # fmt: off
@@ -904,7 +904,7 @@ def _topk_topp_warmup_inputs(vllm_config: Any) -> dict[str, Any]:
         k=TritonWarmupTensor(torch.int32) if topk_enabled else None,
         p=TritonWarmupTensor(torch.float32) if topp_enabled else None,
         mask_value=float("-inf"),
-        num_sm=num_compute_units(torch.accelerator.current_device_index()),
+        num_sm=num_compute_units(),
     )
 
 
@@ -936,39 +936,6 @@ def _topk_topp(
         TOPK_ENABLED=topk_enabled,
         TOPP_ENABLED=topp_enabled,
     )
-
-
-def is_supported(vocab_size: int) -> bool:
-    return vocab_size > 1
-
-
-def register_warmups() -> None:
-    _topk_topp.register_warmup()
-
-
-def _buffer(
-    device: torch.device, vocab_size: int, num_programs: int, num_sm: int
-) -> torch.Tensor:
-    buf_key = (device, torch.float32, vocab_size)
-    buffer = _TRITON_BUFFER_CACHE.get(buf_key)
-    if buffer is None or buffer.shape[0] < num_programs:
-        size = min(next_power_of_2(num_programs), num_sm)
-        buffer = torch.empty((size, vocab_size), dtype=torch.float32, device=device)
-        _TRITON_BUFFER_CACHE[buf_key] = buffer
-    if buffer.shape[0] > num_programs:
-        buffer = buffer[:num_programs]
-    return buffer
-
-
-def reserve_workspace(device: torch.device, rows: int, vocab_size: int) -> None:
-    """Reserve verification workspace before the KV cache is sized."""
-    if rows > 0:
-        index = device.index
-        if index is None:
-            index = torch.accelerator.current_device_index()
-        num_sm = num_compute_units(index)
-        indexed_device = torch.device(device.type, index)
-        _buffer(indexed_device, vocab_size, min(num_sm, rows), num_sm)
 
 
 def apply_top_k_top_p_triton(
@@ -1011,15 +978,29 @@ def apply_top_k_top_p_triton(
 
     if k is not None:
         assert k.ndim == 1 and k.shape[0] == batch_size
-        k = k.to(torch.int32)
+        k_ptr = k.to(torch.int32)
+    else:
+        k_ptr = logits  # Dummy pointer (won't be read)
 
     if p is not None:
         assert p.ndim == 1 and p.shape[0] == batch_size
-        p = p.to(torch.float32)
+        p_ptr = p.to(torch.float32)
+    else:
+        p_ptr = logits  # Dummy pointer (won't be read)
 
-    num_sm = num_compute_units(logits.get_device())
-    num_programs = min(num_sm, batch_size)
-    buffer = _buffer(logits.device, vocab_size, num_programs, num_sm)
+    num_sm = num_compute_units(logits.device.index)
+
+    NUM_PROGRAMS = min(num_sm, batch_size)
+
+    # Cache per-Triton Program buffer on each device.
+    buf_key = (logits.device, logits.dtype, vocab_size)
+    buffer = _TRITON_BUFFER_CACHE.get(buf_key)
+    if buffer is None or buffer.shape[0] < NUM_PROGRAMS:
+        size = min(next_power_of_2(NUM_PROGRAMS), num_sm)
+        buffer = logits.new_empty((size, vocab_size))
+        _TRITON_BUFFER_CACHE[buf_key] = buffer
+    if buffer.shape[0] > NUM_PROGRAMS:
+        buffer = buffer[:NUM_PROGRAMS]
 
     # Cache lookup table entries on each device.
     tables = _TRITON_TABLE_CACHE.get(logits.device)
@@ -1039,8 +1020,8 @@ def apply_top_k_top_p_triton(
         buffer,
         percentile_to_std_table,
         normal_cdf_to_sigma_table,
-        k,
-        p,
+        k_ptr if topk_enabled else None,
+        p_ptr if topp_enabled else None,
         mask_value,
         num_sm,
     )
@@ -1048,6 +1029,7 @@ def apply_top_k_top_p_triton(
     return logits
 
 
-def reset_buffer_cache() -> None:
+def reset_buffer_cache():
     _TRITON_BUFFER_CACHE.clear()
     _TRITON_TABLE_CACHE.clear()
+    torch.accelerator.empty_cache()
