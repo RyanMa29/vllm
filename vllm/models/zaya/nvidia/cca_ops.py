@@ -26,13 +26,7 @@ token's input and delayed value, prefill requests their last two and last one.
 import torch
 
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-
-# Programmatic dependent launch: kernels start during their predecessor's tail
-# and wait for it (gdc_wait) before reading their inputs
-_PDL = current_platform.is_arch_support_pdl()
-_LAUNCH_PDL = {"launch_pdl": True} if _PDL else {}
 
 
 @triton.jit
@@ -160,31 +154,6 @@ def _residual_cols(
     return 0.5 * (acc / GROUP + x0)
 
 
-@triton.jit
-def _store_kv_cache(
-    cache_ptr,
-    scale_ptr,
-    slot,
-    cols,
-    x,
-    mask,
-    stride_block,
-    stride_pos,
-    stride_head,
-    D: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Store `x[t, c]`, columns `c` over heads of `D`, at the paged cache's `slot[t]`
-    (quantizing with `scale` for an FP8 cache)."""
-    cache_dtype = cache_ptr.dtype.element_ty
-    if cache_dtype == tl.float8e4nv:
-        x = x.to(tl.float32) / tl.load(scale_ptr)
-    address = ((slot // BLOCK_SIZE) * stride_block + (slot % BLOCK_SIZE) * stride_pos)[
-        :, None
-    ] + ((cols // D) * stride_head + cols % D)[None, :]
-    tl.store(cache_ptr + address, x.to(cache_dtype), mask=mask & (slot >= 0)[:, None])
-
-
 # The batch counts are not specialized on (== 1, divisible by 16): each new mix
 # of decodes and prefill chunks would compile a variant, a ~1 s serving stall
 # that no warmup can enumerate. Nothing in the kernel benefits from the hints.
@@ -202,10 +171,6 @@ def _cca_qkv_kernel(
     stride_proj,
     out_ptr,
     stride_out,
-    q_out_ptr,
-    stride_q_out,
-    q_rows_ptr,
-    q_scale_ptr,
     positions_ptr,
     cos_sin_ptr,
     stride_cos_sin,
@@ -232,15 +197,6 @@ def _cca_qkv_kernel(
     num_tokens,
     canvas_start,
     scale,
-    key_cache_ptr,
-    value_cache_ptr,
-    k_scale_ptr,
-    v_scale_ptr,
-    slot_mapping_ptr,
-    stride_cache_block,
-    stride_cache_pos,
-    stride_cache_head,
-    counts_ptr,
     NUM_Q: tl.constexpr,
     NUM_KV: tl.constexpr,
     D: tl.constexpr,
@@ -253,11 +209,6 @@ def _cca_qkv_kernel(
     DECODE_ROWS: tl.constexpr,
     WRITE_DECODE: tl.constexpr,
     CANVAS: tl.constexpr,
-    PACK_Q: tl.constexpr,
-    KV_CACHE: tl.constexpr,
-    CACHE_BLOCK: tl.constexpr,
-    USE_PDL: tl.constexpr,
-    DEV_COUNTS: tl.constexpr = False,
 ):
     head = tl.program_id(1)
     QK_HEADS: tl.constexpr = NUM_Q + NUM_KV
@@ -267,22 +218,6 @@ def _cca_qkv_kernel(
     w = wg_ptr + head * 2 * D * D + o[:, None] * D + o[None, :]
     w_prev_tap = tl.load(w, mask=head < QK_HEADS, other=0.0)
     w_cur_tap = tl.load(w + D * D, mask=head < QK_HEADS, other=0.0)
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-    if DEV_COUNTS:
-        # A CUDA graph sized for the largest step: the step's counts are read
-        # from the device (`counts`: decodes, decode tokens, prefills, tokens,
-        # canvas start) and programs past its rows return
-        num_decodes = tl.load(counts_ptr)
-        num_decode_tokens = tl.load(counts_ptr + 1)
-        num_prefills = tl.load(counts_ptr + 2)
-        num_tokens = tl.load(counts_ptr + 3)
-        canvas_start = tl.load(counts_ptr + 4)
-        rows_end = num_tokens
-        if CANVAS:
-            rows_end = canvas_start + (num_decodes + num_prefills) * CANVAS
-        if tl.program_id(0) * BLOCK_T >= rows_end:
-            return
     t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     mask_t = t < num_tokens
     if CANVAS:
@@ -333,10 +268,6 @@ def _cca_qkv_kernel(
     out_row = out_ptr + t.to(tl.int64)[:, None] * stride_out
     dtype = proj_ptr.dtype.element_ty
     m = mask_t[:, None]
-    if KV_CACHE:
-        # Scheduled tokens' keys and values also go to the paged KV cache
-        cache_slot = tl.load(slot_mapping_ptr + t, mask=t < num_tokens, other=-1)
-        cache_slot = cache_slot.to(tl.int64)
 
     if head == QK_HEADS:
         # Value heads: the current half, then the previous token's delayed half
@@ -365,33 +296,6 @@ def _cca_qkv_kernel(
         v_prev = tl.where(prev_in_batch[:, None], v_prev, v_first)
         tl.store(out_row + QK_HEADS * D + cols[None, :], v_cur, mask=m)
         tl.store(out_row + QK_HEADS * D + HALF_V + cols[None, :], v_prev, mask=m)
-        if KV_CACHE:
-            _store_kv_cache(
-                value_cache_ptr,
-                v_scale_ptr,
-                cache_slot,
-                cols,
-                v_cur,
-                m,
-                stride_cache_block,
-                stride_cache_pos,
-                stride_cache_head,
-                D,
-                CACHE_BLOCK,
-            )
-            _store_kv_cache(
-                value_cache_ptr,
-                v_scale_ptr,
-                cache_slot,
-                HALF_V + cols,
-                v_prev,
-                m,
-                stride_cache_block,
-                stride_cache_pos,
-                stride_cache_head,
-                D,
-                CACHE_BLOCK,
-            )
         if HAS_STATE and WRITE_DECODE:
             v_del = tl.load(row_ptr + QK_HEADS * D + HALF_V + cols[None, :], mask=m)
             tl.debug_barrier()
@@ -475,33 +379,8 @@ def _cca_qkv_kernel(
     sin = tl.load(cs + HALF, mask=rot[None, :], other=0.0).to(tl.float32)
     sin = tl.where(lower[None, :], -sin, sin)
     y = y * cos + y_partner * sin
-    if PACK_Q and head < NUM_Q:
-        # Query heads go to their row of the packed query buffer
-        q_row = tl.load(q_rows_ptr + t).to(tl.int64)
-        q_out = q_out_ptr + q_row[:, None] * stride_q_out + head * D
-        if q_out_ptr.dtype.element_ty == tl.float8e4nv:
-            # Static per-tensor FP8 queries for an FP8 KV cache, as QuantFP8
-            # (from the BF16-rounded value, as QuantFP8 reads the BF16 query)
-            y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
-            y = tl.clamp(y * (1.0 / tl.load(q_scale_ptr)), -448.0, 448.0)
-        tl.store(q_out + o[None, :], y.to(q_out_ptr.dtype.element_ty), mask=m)
-    else:
-        out_y = y.to(out_ptr.dtype.element_ty)
-        tl.store(out_row + head * D + o[None, :], out_y, mask=m)
-        if KV_CACHE and head >= NUM_Q:
-            _store_kv_cache(
-                key_cache_ptr,
-                k_scale_ptr,
-                cache_slot,
-                (head - NUM_Q) * D + o,
-                out_y,
-                m,
-                stride_cache_block,
-                stride_cache_pos,
-                stride_cache_head,
-                D,
-                CACHE_BLOCK,
-            )
+    out_y = y.to(out_ptr.dtype.element_ty)
+    tl.store(out_row + head * D + o[None, :], out_y, mask=m)
 
 
 @triton.jit
@@ -570,30 +449,20 @@ def _cca_update_state_kernel(
     ckpt_slot_ptr,
     num_decodes,
     num_decode_tokens,
-    counts_ptr,
     CHANNELS: tl.constexpr,
     DELAYED: tl.constexpr,
     DELAYED_OFF: tl.constexpr,
     STATE_W: tl.constexpr,
     BLOCK_C: tl.constexpr,
-    USE_PDL: tl.constexpr,
     CHECKPOINTS: tl.constexpr,
-    DEV_COUNTS: tl.constexpr = False,
 ):
     """Advance one request's state: all of a decode request's inputs and delayed
     values, a prefill request's last two inputs and last delayed value. With
     CHECKPOINTS, also store in a prefill's checkpoint slot its state at the
     checkpoint's offset (none at offset 0); a checkpoint lies at least a block
     into its prefill, so its inputs are all the prefill's."""
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
     p = tl.program_id(0)
     block = tl.program_id(1)
-    if DEV_COUNTS:
-        # Graph-sized grid: decode tokens and prefills from the device
-        num_decode_tokens = tl.load(counts_ptr + 1)
-        if p >= num_decodes + tl.load(counts_ptr + 2):
-            return
     if p < num_decodes:
         start = tl.load(qsl_d_ptr + p)
         end = tl.load(qsl_d_ptr + p + 1)
@@ -684,15 +553,7 @@ def cca_qkv(
     decode_rows: int = 0,
     canvas_start: int = 0,
     canvas_rows: int = 0,
-    q_out: torch.Tensor | None = None,
-    q_rows: torch.Tensor | None = None,
-    q_scale: torch.Tensor | None = None,
-    kv_cache: tuple[torch.Tensor, ...] | None = None,
     commit: bool = True,
-    block_t: int | None = None,
-    num_warps: int | None = None,
-    counts: torch.Tensor | None = None,
-    max_reqs: int = 0,
 ) -> bool:
     """Write attention-ready `[q | k | v]` rows of `proj` into `out`.
 
@@ -706,16 +567,7 @@ def cca_qkv(
     must. With `canvas_rows`, each request (decodes, then prefills)
     also has that many canvas tokens from row `canvas_start` on, which continue
     from its anchor (a decode's first token, a prefill chunk's last) without
-    changing its state. Given `q_out`, token `t`'s query heads go to row
-    `q_rows[t]` of it instead of `out` (an FP8 `q_out` is quantized with the
-    per-tensor `q_scale`). Given `counts` (int32 on the device: decodes,
-    decode tokens, prefills, scheduled tokens, canvas start), the batch counts
-    are read from it, for CUDA graphs that replay steps of any composition:
-    `num_tokens` is then the rows the grid covers and the request tensors hold
-    up to `max_reqs` entries. Given `kv_cache = (key_cache,
-    value_cache, k_scale, v_scale, slot_mapping)`, paged `[blocks, block_size,
-    heads, head_dim]` views, the scheduled tokens' keys and values are also
-    stored at their slots (none for a negative slot).
+    changing its state.
     """
     if num_tokens == 0:
         return True
@@ -747,52 +599,27 @@ def cca_qkv(
         query_start_loc_p,
     )
     end = num_tokens
-    if counts is not None:
-        assert block_t is not None and num_warps is not None
-    elif canvas_rows:
+    if canvas_rows:
         end = canvas_start + (num_decodes + num_prefills) * canvas_rows
     else:
         canvas_start = num_tokens
-    if block_t is None:
-        # Measured on Blackwell for single-forward decode (24 rows per request): 8-row
-        # tiles up to 288 rows, 32-row tiles from 768; prefill keeps 16
-        block_t = 16
-        # Tuned tiles only for decode-only canvas steps: with prefill rows the
-        # tile must not depend on the step's rows (a prompt's rows then round
-        # the same in any chunk, so a prefix hit reproduces a cold prefill)
-        if canvas_rows and num_prefills == 0:
-            block_t = 8 if end <= 288 else 32 if end >= 768 else 16
-            if end >= 1536 and current_platform.is_rocm():
-                # On MI355X, 64-row tiles of 4 warps are faster from 1536 rows
-                block_t = 64
-        elif end <= 4 and current_platform.is_rocm():
-            # On MI355X, 2-row tiles are fastest for single-request AR decode
-            block_t = 2
-    if num_warps is None:
-        # From 1536 rows every SM is full of programs (two per SM, by registers)
-        # and 8 warps per 32-row tile finish sooner. The QK-norm sum then adds in
-        # another order, so a few outputs per million round to the next value
-        num_warps = (
-            8
-            if canvas_rows and num_prefills == 0 and end >= 1536 and block_t == 32
-            else 4
-        )
+    block_t = 16
+    # Tuned tiles only for decode-only canvas steps: with prefill rows the
+    # tile must not depend on the step's rows (a prompt's rows then round
+    # the same in any chunk, so a prefix hit reproduces a cold prefill)
+    if canvas_rows and num_prefills == 0:
+        block_t = 8 if end <= 288 else 32 if end >= 768 else 16
+    num_warps = (
+        8 if canvas_rows and num_prefills == 0 and end >= 1536 and block_t == 32 else 4
+    )
     # A request's reads must precede its writes: all its rows in one program
     commit = commit and decode_rows > 0 and block_t % decode_rows == 0
     grid = (triton.cdiv(end, block_t), num_q_heads + num_kv_heads + 1)
-    key_cache, value_cache, k_scale, v_scale, slot_mapping = kv_cache or (
-        (out,) * 4 + (positions,)
-    )
-    assert kv_cache is None or key_cache.stride() == value_cache.stride()
     _cca_qkv_kernel[grid](
         proj,
         proj.stride(0),
         out,
         out.stride(0),
-        out if q_out is None else q_out,
-        0 if q_out is None else q_out.stride(0),
-        positions if q_rows is None else q_rows,
-        out if q_scale is None else q_scale,
         positions,
         cos_sin_cache,
         cos_sin_cache.stride(0),
@@ -819,15 +646,6 @@ def cca_qkv(
         num_tokens,
         canvas_start,
         head_dim**0.5,
-        key_cache,
-        value_cache,
-        k_scale,
-        v_scale,
-        slot_mapping,
-        key_cache.stride(0) if kv_cache else 0,
-        key_cache.stride(1) if kv_cache else 0,
-        key_cache.stride(2) if kv_cache else 0,
-        positions if counts is None else counts,
         NUM_Q=num_q_heads,
         NUM_KV=num_kv_heads,
         D=head_dim,
@@ -835,19 +653,13 @@ def cca_qkv(
         STATE_W=conv_state.shape[-2] if has_state else 2,
         BLOCK_T=block_t,
         # Fixed for up to 255 requests so batch composition never recompiles
-        SEARCH=max(8, max(num_prefills, num_decodes, max_reqs).bit_length()),
+        SEARCH=max(8, max(num_prefills, num_decodes).bit_length()),
         HAS_STATE=has_state,
         SPEC=spec,
         DECODE_ROWS=decode_rows,
         WRITE_DECODE=commit,
         CANVAS=canvas_rows,
-        PACK_Q=q_out is not None,
-        KV_CACHE=kv_cache is not None,
-        CACHE_BLOCK=key_cache.shape[1] if kv_cache else 1,
-        USE_PDL=_PDL,
-        DEV_COUNTS=counts is not None,
         num_warps=num_warps,
-        **_LAUNCH_PDL,
     )
     return commit
 
@@ -867,17 +679,13 @@ def cca_update_state(
     state_indices_p: torch.Tensor | None,
     has_initial_state_p: torch.Tensor | None,
     query_start_loc_p: torch.Tensor | None,
-    counts: torch.Tensor | None = None,
     checkpoint: MambaPrefillCheckpointMetadata | None = None,
 ) -> None:
     """Advance state once `cca_qkv` has read it: of the prefill requests, and of
-    the decode requests unless `cca_qkv` committed them. With `counts` (see
-    `cca_qkv`), the prefill count is read from the device and the grid covers
-    `query_start_loc_p`'s capacity. With `checkpoint`, also store each prefill's
-    state at its checkpoint offset (none at 0) in the checkpoint's slot."""
+    the decode requests unless `cca_qkv` committed them. With `checkpoint`,
+    store each prefill's state at its checkpoint offset in its checkpoint slot."""
     num_upd_decodes = 0 if decodes_committed else num_decodes
     num_prefills = 0 if query_start_loc_p is None else query_start_loc_p.shape[0] - 1
-    assert counts is None or decodes_committed
     if num_upd_decodes + num_prefills == 0:
         return
     if query_start_loc_d is None:
@@ -908,15 +716,11 @@ def cca_update_state(
         query_start_loc_p if checkpoint is None else checkpoint.state_indices,
         num_upd_decodes,
         num_decode_tokens,
-        positions if counts is None else counts,
         CHANNELS=num_qk_channels,
         DELAYED=delayed_state.shape[-1],
         DELAYED_OFF=delayed_offset,
         STATE_W=conv_state.shape[-2],
         BLOCK_C=block_c,
-        USE_PDL=_PDL,
         CHECKPOINTS=checkpoint is not None,
-        DEV_COUNTS=counts is not None,
         num_warps=4,
-        **_LAUNCH_PDL,
     )

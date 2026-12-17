@@ -8,24 +8,16 @@ from transformers.models.zaya.configuration_zaya import ZayaConfig
 
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.attention.attention import (
-    unified_attention_with_output,
-)
 from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .canvas import ZayaCanvas
 from .cca import ZayaCCA
-from .norm import gfx950_decode_fusions
-from .single_forward_attention import (
-    _zaya_single_forward_attend,
-    _zaya_single_forward_attention,
-)
+from .single_forward_attention import _zaya_single_forward_attend
 
 
 class ZayaQKNorm(nn.Module):
@@ -37,38 +29,9 @@ class ZayaQKNorm(nn.Module):
 
 
 direct_register_custom_op(
-    op_name="zaya_single_forward_attention",
-    op_func=_zaya_single_forward_attention,
-    mutates_args=["output"],
-)
-
-direct_register_custom_op(
-    op_name="zaya_single_forward_attend",
+    op_name="zaya_single_forward_attend_xpu",
     op_func=_zaya_single_forward_attend,
     mutates_args=["qkv", "output"],
-)
-
-
-def _zaya_ar_decode_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    if current_platform.is_cuda():
-        unified_attention_with_output(query, key, value, output, layer_name)
-        return
-    # Only with the CCA kernel storing keys and values (gfx950)
-    from ..amd.rocm import ar_decode_attention
-
-    ar_decode_attention(query, key, value, output, layer_name)
-
-
-direct_register_custom_op(
-    op_name="zaya_ar_decode_attention",
-    op_func=_zaya_ar_decode_attention,
-    mutates_args=["output"],
 )
 
 
@@ -121,30 +84,8 @@ class ZayaAttention(nn.Module):
         self.q_size = self.num_q_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.qkv_proj.bind(self)
-        # On gfx950 and SM100+ CUDA, AR steps (and gfx950 drafting, SM100 TF
-        # verify steps) store their keys and values in the CCA kernel
-        # (`cca_qkv`'s paged-cache output) instead of a separate cache-update
-        # kernel; only with a BF16 cache and a backend that updates it apart, on
-        # ROCm one whose cache `split_kv_cache` views (not ROCM_ATTN's x-packed
-        # keys).
-        ar_cuda_fused_kv = (
-            current_platform.is_cuda()
-            and current_platform.is_device_capability_family(100)
-        )
-        gfx950_fused_kv = gfx950_decode_fusions(quant_config) and (
-            self.attn.attn_backend.get_name()
-            in ("TRITON_ATTN", "ROCM_AITER_UNIFIED_ATTN")
-        )
-        self.qkv_proj.stores_kv = (
-            (gfx950_fused_kv or ar_cuda_fused_kv)
-            and self.attn.kv_cache_dtype == "auto"
-            and self.attn.kv_sharing_target_layer_name is None
-            and not self.attn.attn_backend.forward_includes_kv_cache_update
-        )
         self.prefix = prefix
         self.canvas: ZayaCanvas | None = None
-        self._direct_fa4: bool | None = None
-        self._kv_views: tuple[torch.Tensor, ...] | None = None
 
     def set_canvas(self, canvas: ZayaCanvas) -> None:
         self.canvas = self.qkv_proj.canvas = canvas
@@ -164,16 +105,9 @@ class ZayaAttention(nn.Module):
         if self.canvas is None:
             self.qkv_proj(proj, positions, output)
             q, k, v = output.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            if not self.qkv_proj.stores_kv:
-                return self.attn(q, k, v)
-            attn_output = proj.new_empty(num_tokens, self.q_size)
-            torch.ops.vllm.zaya_ar_decode_attention(
-                *(x.unflatten(1, (-1, self.head_dim)) for x in (q, k, v, attn_output)),
-                self.attn.layer_name,
-            )
-            return attn_output
+            return self.attn(q, k, v)
         attn_output = proj.new_empty(num_tokens, self.q_size)
-        torch.ops.vllm.zaya_single_forward_attend(
+        torch.ops.vllm.zaya_single_forward_attend_xpu(
             proj, positions, output, attn_output, self.prefix
         )
         return attn_output

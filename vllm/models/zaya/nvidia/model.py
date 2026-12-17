@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only ZAYA1 model (AR, and single- and double-forward drafting)."""
 
-import importlib.util
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -27,10 +26,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.model_executor.warmup.cutedsl_warmup import (
-    register_cutedsl_warmup_provider,
-)
-from vllm.platforms import current_platform
 
 from .attention import ZayaAttention
 from .canvas import (
@@ -41,17 +36,8 @@ from .canvas import (
     canvas_padding_mask,
 )
 from .cca import _cca_state_dtypes, _cca_state_shapes
-from .megamoe import MEGAMOE_LOCALIZE_WEIGHTS
-from .mixed_graphs import ZayaMixedGraphs
 from .moe import ZayaSparseMoeBlock
-from .norm import ZayaNormProj, ZayaResidualScaling, gfx950_decode_fusions
-from .router_fold import ZayaRouterFold
-from .single_forward_attention import (
-    _ensure_trtllm_buffers,
-    _joint_pass,
-    _JointFA4Warmup,
-    _resolve_trtllm_bf16_config,
-)
+from .norm import ZayaResidualScaling
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
@@ -61,28 +47,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_SINGLE_FORWARD_PDL = (
-    current_platform.is_cuda() and current_platform.has_device_capability(90)
-)
-_HAS_CUTEDSL: bool | None = None
-
-
-def _has_cutedsl() -> bool:
-    global _HAS_CUTEDSL
-    if _HAS_CUTEDSL is None:
-        try:
-            _HAS_CUTEDSL = importlib.util.find_spec("cutlass.cute") is not None
-        except ModuleNotFoundError:
-            _HAS_CUTEDSL = False
-    return _HAS_CUTEDSL
-
-
-_HAS_CUTEDSL_PREP = (
-    current_platform.is_cuda()
-    and current_platform.has_device_capability(100)
-    and _has_cutedsl()
-)
-
 
 class ZayaDecoderLayer(nn.Module):
     def __init__(
@@ -91,7 +55,6 @@ class ZayaDecoderLayer(nn.Module):
         layer_idx: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
-        router_fold: bool = False,
     ):
         super().__init__()
         size = config.hidden_size
@@ -103,34 +66,6 @@ class ZayaDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(size, eps=config.rms_norm_eps)
         self.mlp = ZayaSparseMoeBlock(config, layer_idx, quant_config, f"{prefix}.mlp")
         self.post_mlp_residual_scale = ZayaResidualScaling(size)
-        self.router_fold: ZayaRouterFold | None = None
-        if router_fold and ZayaRouterFold.supported(self, layer_idx):
-            self.router_fold = ZayaRouterFold(self)
-        # gfx950: norms folded into the GEMVs after them (ZayaNormProj)
-        fusions = self.router_fold is None and gfx950_decode_fusions(quant_config)
-        self.norm_proj = (
-            ZayaNormProj(
-                self.input_layernorm,
-                self.self_attn.qkv_proj.proj,
-                f"{prefix}.norm_proj",
-            )
-            if fusions
-            else None
-        )
-        mlp = self.mlp
-        self.norm_router = (
-            ZayaNormProj(
-                self.post_attention_layernorm,
-                mlp.gate.down_proj,
-                f"{prefix}.norm_router",
-                store_normed=True,
-            )
-            if fusions
-            and not mlp.quantized_input_rows
-            and not mlp.megamoe_layer
-            and not mlp.is_sequence_parallel
-            else None
-        )
 
     def forward(
         self,
@@ -143,47 +78,20 @@ class ZayaDecoderLayer(nn.Module):
         """Returns the MoE output and the fp32 residual stream it is yet to be
         added to (by the next layer's `residual_scale`, the post-MLP scaling of
         this one); each sublayer runs in the model dtype."""
-        if self.router_fold is not None and residual_scale is not None:
-            assert hidden_states is not None
-            return self.router_fold(
-                hidden_states, residual, residual_scale, positions, router_states
+        if residual_scale is None:
+            normed = self.input_layernorm(
+                residual.to(self.input_layernorm.weight.dtype)
             )
-        if residual_scale is not None and self.norm_proj is not None:
-            assert hidden_states is not None
-            proj, residual = self.norm_proj(hidden_states, residual, residual_scale)
-            attn = self.self_attn
-            hidden_states = attn.o_proj(attn.attend(proj, positions))
         else:
-            if residual_scale is None:
-                normed = self.input_layernorm(
-                    residual.to(self.input_layernorm.weight.dtype)
-                )
-            else:
-                assert hidden_states is not None
-                normed, residual = residual_scale(
-                    hidden_states, residual, self.input_layernorm
-                )
-            hidden_states = self.self_attn(normed, positions)
-        if self.norm_router is not None:
-            router_hidden, residual, normed = self.norm_router(
-                hidden_states, residual, self.post_attention_residual_scale
+            assert hidden_states is not None
+            normed, residual = residual_scale(
+                hidden_states, residual, self.input_layernorm
             )
-            hidden_states, router_states = self.mlp(
-                normed, router_states, router_hidden=router_hidden
-            )
-            return hidden_states, residual, router_states
-        fp8_rows = self.mlp.quantized_input_rows
-        normed, residual, *quantized = self.post_attention_residual_scale(
-            hidden_states,
-            residual,
-            self.post_attention_layernorm,
-            fp8_rows,
-            self.mlp.megamoe_layer,
+        hidden_states = self.self_attn(normed, positions)
+        normed, residual = self.post_attention_residual_scale(
+            hidden_states, residual, self.post_attention_layernorm
         )
-        quantized_hidden_states = quantized if fp8_rows else None
-        hidden_states, router_states = self.mlp(
-            normed, router_states, quantized_hidden_states=quantized_hidden_states
-        )
+        hidden_states, router_states = self.mlp(normed, router_states)
         return hidden_states, residual, router_states
 
 
@@ -197,29 +105,12 @@ class ZayaModel(nn.Module):
         )
         self.input_hidden_states_scale = nn.Parameter(torch.ones(config.hidden_size))
         self.input_hidden_states_bias = nn.Parameter(torch.zeros(config.hidden_size))
-        # The router fold (see ZayaRouterFold) is on by default on Blackwell
-        # and with the gfx950 decode fusions, where it is tuned;
-        # additional_config {"zaya_router_fold": false|true} overrides it
-        additional_config = vllm_config.additional_config
-        if not isinstance(additional_config, dict):
-            additional_config = {}
-        router_fold = bool(
-            additional_config.get(
-                "zaya_router_fold",
-                (
-                    current_platform.is_cuda()
-                    and current_platform.is_device_capability_family(100)
-                )
-                or gfx950_decode_fusions(vllm_config.quant_config),
-            )
-        )
         self.layers = nn.ModuleList(
             ZayaDecoderLayer(
                 config,
                 i,
                 vllm_config.quant_config,
                 f"{prefix}.layers.{i}",
-                router_fold=router_fold,
             )
             for i in range(config.num_hidden_layers)
         )
@@ -262,12 +153,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         # token's entry, so it is copied whole, not from the accepted token's slot
         return (get_positional_copy_spec, get_positional_copy_spec)
 
-    @staticmethod
-    def get_model_state_cls():
-        from .model_state import ZayaModelState
-
-        return ZayaModelState
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -276,8 +161,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             "single_forward",
             "double_forward",
         )
-        # Set by the speculator; `ZayaModelState` calls it.
-        self.start_sf_draft_prefetch: Callable[[int], None] | None = None
         if vllm_config.num_speculative_tokens and not self.single_forward:
             raise NotImplementedError(
                 "ZAYA1 supports only the single_forward and double_forward "
@@ -287,8 +170,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         self.model = ZayaModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        # FULL graphs of mixed steps, captured by `ZayaModelState`
-        self.mixed_graphs: ZayaMixedGraphs | None = None
         if self.single_forward:
             self._init_single_forward(vllm_config)
         self.lm_head = ParallelLMHead(
@@ -354,27 +235,7 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             rows,
             single_forward["mask_token_id"],
             vllm_config.model_config.max_model_len,
-            vllm_config.scheduler_config.max_num_seqs,
         )
-        # additional_config, both default true (`_joint_fa4_path`): below
-        # _SPLIT_MIN_REQS requests, "zaya_fa4_split_policy" lets the joint pass
-        # take up to _JOINT_MAX_SPLITS KV splits per request (off: FA4's own
-        # choice, the call from before), and "zaya_fa4_plan_once" builds FA4's
-        # plan for them once per forward instead of once per layer
-        extra = vllm_config.additional_config
-        extra = extra if isinstance(extra, dict) else {}
-        self.canvas.fa4_plan_once = bool(extra.get("zaya_fa4_plan_once", True))
-        self.canvas.fa4_split_policy = bool(extra.get("zaya_fa4_split_policy", True))
-        (
-            self.canvas.trtllm_bf16,
-            self.canvas.trtllm_bf16_max_reqs,
-        ) = _resolve_trtllm_bf16_config(extra)
-        if self.canvas.trtllm_bf16:
-            logger.info_once(
-                "ZAYA: FlashInfer trtllm-gen joint decode pass on for BF16 KV "
-                "(up to %d requests)",
-                self.canvas.trtllm_bf16_max_reqs,
-            )
         for layer in self.model.layers:
             layer.self_attn.set_canvas(self.canvas)
         max_reqs = vllm_config.scheduler_config.max_num_seqs
@@ -415,24 +276,9 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         }
         for name, tensor in buffers.items():
             self.register_buffer(name, tensor, persistent=False)
-        # Pre-allocate trtllm-gen workspace and multi-CTA counter before KV-cache
-        # memory profiling and CUDA graph capture.
-        if self.canvas.trtllm_bf16 and self.canvas_hidden.is_cuda:
-            max_packed = max_reqs * (vllm_config.num_speculative_tokens + 1 + rows)
-            _ensure_trtllm_buffers(
-                self.canvas_hidden.device,
-                max_packed,
-                self.config.num_attention_heads,
-            )
-        # Compiles the joint pass's FA4 kernels before serving
-        self._joint_fa4_warmup = _JointFA4Warmup(self)
-        register_cutedsl_warmup_provider(self._joint_fa4_warmup)
         self._draft_block_table: torch.Tensor | None = None
-        # Decode-only staging (`_stage_canvas_decode`): context lengths, packed
-        # rows, packed sources, packed canvas starts, packed query start locs
-        self._canvas_stage_buffers: tuple[torch.Tensor, ...] | None = None
-        if not self.double_forward:
-            self.mixed_graphs = ZayaMixedGraphs(self, vllm_config)
+        # Scratch buffers for decode-only canvas staging.
+        self._canvas_stage_context_lens: torch.Tensor | None = None
 
     def _stage_canvas(
         self, input_ids: torch.Tensor, positions: torch.Tensor
@@ -476,9 +322,7 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         num_decodes = cca.num_decodes
         num_reqs = num_decodes + cca.num_prefills
         num_tokens = input_ids.shape[0]
-        # Piecewise graphs are keyed by the scheduled rows alone, so their steps
-        # (mixed steps without a FULL graph, `ZayaMixedGraphs`) draft with a
-        # forward of their own, as double-forward drafting does
+        # Piecewise graphs leave drafting to a separate forward.
         will_skip = self.double_forward or runtime_mode == CUDAGraphMode.PIECEWISE
         starts = attn.query_start_loc[: num_reqs + 1]
         if self._draft_block_table is None:
@@ -491,56 +335,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             else None
         )
         state_p = cca.state_indices_tensor_p
-        if (
-            will_skip
-            and _HAS_CUTEDSL_PREP
-            and num_reqs > 0
-            and positions.is_cuda
-            and positions.dtype == torch.int64
-            and positions.stride(0) == 1
-            and starts.dtype == torch.int32
-            and starts.stride(0) == 1
-            and attn.block_table.dtype == torch.int32
-            and attn.block_table.stride(1) == 1
-            and self._draft_block_table.dtype == torch.int32
-            and self._draft_block_table.stride(1) == 1
-            and (
-                num_decodes == 0
-                or (state_d is not None and state_d.dtype == torch.int32)
-            )
-            and (
-                num_reqs == num_decodes
-                or (state_p is not None and state_p.dtype == torch.int32)
-            )
-        ):
-            from .cutedsl_single_forward_prep import (
-                cutedsl_tf_verify_prep,
-            )
-
-            cutedsl_tf_verify_prep(
-                starts,
-                positions,
-                state_d,
-                state_p,
-                attn.block_table[:num_reqs],
-                self.canvas_anchor_positions,
-                self._draft_state_indices,
-                self._draft_block_table,
-                num_decodes,
-                num_reqs,
-                num_tokens,
-                use_pdl=_SINGLE_FORWARD_PDL,
-            )
-            canvas.num_tokens = num_tokens
-            canvas.num_reqs = num_reqs
-            canvas.anchor_positions = self.canvas_anchor_positions[:num_reqs]
-            canvas.context_lens = None
-            canvas.state_indices = self._draft_state_indices[:num_reqs]
-            canvas.query_start_loc = self._canvas_query_start_loc[: num_reqs + 1]
-            canvas.block_table = attn.block_table[:num_reqs]
-            self.canvas_skipped = True
-            canvas.active = False
-            return input_ids, positions
         # The anchor: a decode's first row, a prefill chunk's last row
         anchor_rows = torch.cat([starts[:num_decodes], starts[num_decodes + 1 :] - 1])
         anchors = positions[anchor_rows.clamp(0, num_tokens - 1)]
@@ -549,7 +343,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             slots.insert(0, state_d)
         canvas.num_tokens = num_tokens
         canvas.num_reqs = num_reqs
-        canvas.anchor_positions = anchors
         canvas.context_lens = (anchors + 1).to(torch.int32)
         canvas.state_indices = torch.cat([x for x in slots if x is not None])
         canvas.query_start_loc = self._canvas_query_start_loc[: num_reqs + 1]
@@ -562,10 +355,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         if self.canvas_skipped:
             canvas.active = False
             return input_ids, positions
-        canvas.packed_rows = None
-        canvas.joint = canvas.pack_queries = False
-        if cca.num_prefills == 0:
-            self._pack_canvas(starts, num_tokens, attn.max_query_len)
         total = num_tokens + num_reqs * canvas.rows
         ids = self._canvas_input_ids[:total]
         ids[:num_tokens] = input_ids
@@ -580,26 +369,17 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def _stage_canvas_decode(
         self, input_ids: torch.Tensor, positions: torch.Tensor, cca, attn
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`_stage_canvas` and `_pack_canvas` of a decode-only step with the
-        canvas, in one launch instead of about 29 small torch ops."""
+        """Stage a decode-only step and its canvas in one kernel launch."""
         canvas = self.canvas
         num_reqs, rows = cca.num_decodes, canvas.rows
         if self._draft_block_table is None:
             self._draft_block_table = attn.block_table.new_zeros(
                 self._draft_state_indices.shape[0], attn.block_table.shape[1]
             )
-        if self._canvas_stage_buffers is None:
-            device = input_ids.device
-            max_reqs = self._draft_state_indices.shape[0]
-            max_tokens = self._canvas_input_ids.numel()
-            self._canvas_stage_buffers = (
-                torch.empty(max_reqs, dtype=torch.int32, device=device),
-                torch.empty(max_tokens, dtype=torch.int64, device=device),
-                torch.empty(max_tokens, dtype=torch.int64, device=device),
-                torch.empty(max_reqs, dtype=torch.int64, device=device),
-                torch.empty(max_reqs + 1, dtype=torch.int32, device=device),
+        if self._canvas_stage_context_lens is None:
+            self._canvas_stage_context_lens = torch.empty_like(
+                self._draft_state_indices
             )
-        context_lens, packed, sources, canvas_start, pqsl = self._canvas_stage_buffers
         query_start_loc = attn.query_start_loc[: num_reqs + 1]
         block_table = attn.block_table[:num_reqs]
         total = input_ids.shape[0] + num_reqs * rows
@@ -614,13 +394,8 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         (
             ids,
             pos,
-            anchors,
             context_lens,
             state_indices,
-            packed,
-            sources,
-            canvas_start,
-            pqsl,
         ) = _stage_canvas_decode(
             input_ids,
             positions,
@@ -632,12 +407,8 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 self._canvas_input_ids,
                 self._canvas_positions,
                 self.canvas_anchor_positions,
-                context_lens,
+                self._canvas_stage_context_lens,
                 self._draft_state_indices,
-                packed,
-                sources,
-                canvas_start,
-                pqsl,
             ),
             rows,
             canvas.mask_token_id,
@@ -649,50 +420,11 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         self.canvas_skipped = False
         canvas.num_tokens = input_ids.shape[0]
         canvas.num_reqs = num_reqs
-        canvas.anchor_positions = anchors
         canvas.context_lens = context_lens
         canvas.state_indices = state_indices
         canvas.query_start_loc = self._canvas_query_start_loc[: num_reqs + 1]
         canvas.block_table = block_table
-        canvas.packed_rows = packed
-        canvas.packed_sources = sources
-        canvas.packed_canvas_start = canvas_start
-        canvas.scheduled_query_start_loc = query_start_loc
-        canvas.joint = _joint_pass(self.model.layers[0].self_attn.attn)
-        canvas.pack_queries = canvas.joint
-        canvas.packed_query_start_loc = pqsl
-        canvas.max_packed_rows = attn.max_query_len + rows
-        canvas.fa4_args = None  # built by the first layer's joint pass
         return ids, pos
-
-    def _pack_canvas(
-        self, query_start_loc: torch.Tensor, num_tokens: int, max_query_len: int
-    ) -> None:
-        """Order rows by request, each request's canvas then its scheduled rows."""
-        canvas = self.canvas
-        num_reqs, rows = canvas.num_reqs, canvas.rows
-        device = query_start_loc.device
-        row = torch.arange(num_tokens, device=device, dtype=query_start_loc.dtype)
-        request = torch.searchsorted(query_start_loc[1:], row, right=True)
-        packed_starts = query_start_loc + rows * torch.arange(
-            num_reqs + 1, device=device
-        )
-        canvas_start = packed_starts[:-1]
-        canvas_rows = canvas_start[:, None] + self._draft_offsets[:rows]
-        # Padding rows after the last request keep their places after the canvases
-        canvases_before = (request + 1).clamp(max=num_reqs)
-        packed = torch.cat([row + rows * canvases_before, canvas_rows.flatten()])
-        sources = torch.empty_like(packed)
-        sources[packed] = torch.arange(packed.shape[0], device=device)
-        canvas.packed_rows = packed
-        canvas.packed_sources = sources
-        canvas.packed_canvas_start = canvas_start
-        canvas.scheduled_query_start_loc = query_start_loc
-        canvas.joint = _joint_pass(self.model.layers[0].self_attn.attn)
-        canvas.pack_queries = canvas.joint
-        canvas.packed_query_start_loc = packed_starts.to(torch.int32)
-        canvas.max_packed_rows = max_query_len + rows
-        canvas.fa4_args = None  # built by the first layer's joint pass
 
     def double_forward_draft(
         self,
@@ -731,8 +463,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             context_lens = positions.to(torch.int32)
         canvas.active = True
         canvas.num_tokens = 0
-        canvas.packed_rows = None
-        canvas.joint = canvas.pack_queries = False
         canvas.num_reqs = num_reqs
         canvas.segment_rows = rows
         canvas.leading_token = True
@@ -765,10 +495,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         if not self.single_forward:
             return self.model(input_ids, positions, inputs_embeds)
         assert input_ids is not None and inputs_embeds is None
-        if self.mixed_graphs is not None:
-            hidden_states = self.mixed_graphs.replay(input_ids, positions)
-            if hidden_states is not None:
-                return hidden_states
         num_tokens = input_ids.shape[0]
         input_ids, positions = self._stage_canvas(input_ids, positions)
         context = get_forward_context()
@@ -810,17 +536,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 )
             loaded.add(name)
 
-        def load_megamoe(
-            layer: str, param_name: str, weight: torch.Tensor, shard_id: str
-        ) -> None:
-            megamoe = self.get_submodule(f"{layer}.mlp").megamoe
-            if megamoe is None:
-                return
-            if param_name != "weight":
-                raise ValueError("ZAYA MegaMoE needs a BF16 expert checkpoint")
-            for param in megamoe.load_bf16_experts(weight, shard_id):
-                loaded.add(f"{layer}.mlp.megamoe.{param}")
-
         cca_shards = ("q_proj", "k_proj", "v_proj_current", "v_proj_delayed")
         for name, weight in weights:
             if name.startswith("diffusion_"):
@@ -845,11 +560,8 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 gate, up = weight.chunk(2, dim=1)
                 load_expert(f"{experts}.w13_{param_name}", gate, "w1")
                 load_expert(f"{experts}.w13_{param_name}", up, "w3")
-                load_megamoe(prefix, param_name, gate, "w1")
-                load_megamoe(prefix, param_name, up, "w3")
             elif is_expert and proj == "down_proj":
                 load_expert(f"{experts}.w2_{param_name}", weight, "w2")
-                load_megamoe(prefix, param_name, weight, "w2")
             elif name != "lm_head.weight" or not self.config.tie_word_embeddings:
                 param = params[name]
                 loader = getattr(param, "weight_loader", default_weight_loader)
@@ -867,16 +579,4 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
                     dst.copy_(src)
                 old.weight_scale.copy_(fresh.weight_scale)
             logger.info_once("ZAYA1: FP8 lm_head (zaya_fp8_lm_head)")
-        localized = 0
-        for layer in self.model.layers:
-            if layer.router_fold is not None:
-                layer.router_fold.refresh()
-            megamoe = getattr(getattr(layer, "mlp", None), "megamoe", None)
-            if megamoe is not None:
-                if hasattr(megamoe, "finalize_weights"):
-                    megamoe.finalize_weights()
-                elif MEGAMOE_LOCALIZE_WEIGHTS:
-                    localized += megamoe.mega.localize_weights()
-        if localized:
-            logger.info("ZAYA MegaMoE: %d layers' experts localized", localized)
         return loaded
