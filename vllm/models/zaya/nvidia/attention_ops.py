@@ -43,6 +43,8 @@ def _paged_cache(attention: "ZayaAttention"):
 
 
 def _cache_views(attention: "ZayaAttention", layer, kv_cache, num_reqs: int):
+    """Key and value cache views of `kv_cache` and FP8 descales for `num_reqs`
+    requests."""
     impl = layer.impl
     key_cache, value_cache = kv_cache.transpose(1, 2).split(layer.head_size, dim=-1)
     descales = {}

@@ -114,7 +114,8 @@ class ZayaResidualScaling(nn.Module):
         residual: torch.Tensor,
         norm: RMSNorm,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the normalized activations and their updated FP32 residual."""
+        """The new fp32 residual `(hidden_states + b) * s + (residual + b') * s'`
+        and its RMS norm in the model dtype, in one kernel."""
         args = (
             hidden_states,
             residual,

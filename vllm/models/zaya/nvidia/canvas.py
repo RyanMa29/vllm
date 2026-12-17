@@ -19,7 +19,9 @@ from vllm.triton_utils import tl, triton
 def canvas_padding_mask(
     is_padding: torch.Tensor | None, buffer: torch.Tensor, num_rows: int
 ) -> torch.Tensor | None:
-    """Extend the scheduled padding mask with non-padding canvas rows."""
+    """The forward context's `is_padding` for `num_rows` rows, of which the
+    rows past the runner's mask are canvas rows, which are never padding.
+    """
     if is_padding is None or is_padding.shape[0] >= num_rows:
         return is_padding
     mask = buffer[:num_rows]

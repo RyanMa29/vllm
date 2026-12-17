@@ -321,7 +321,8 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         num_decodes = cca.num_decodes
         num_reqs = num_decodes + cca.num_prefills
         num_tokens = input_ids.shape[0]
-        # Piecewise graphs leave drafting to a separate forward.
+        # Piecewise graphs are keyed by the scheduled rows alone, so their steps
+        # draft with a forward of their own, as double-forward drafting does.
         will_skip = self.double_forward or runtime_mode == CUDAGraphMode.PIECEWISE
         starts = attn.query_start_loc[: num_reqs + 1]
         if self._draft_block_table is None:
@@ -368,7 +369,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def _stage_canvas_decode(
         self, input_ids: torch.Tensor, positions: torch.Tensor, cca, attn
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Stage a decode-only step and its canvas in one kernel launch."""
         canvas = self.canvas
         num_reqs, rows = cca.num_decodes, canvas.rows
         if self._draft_block_table is None:

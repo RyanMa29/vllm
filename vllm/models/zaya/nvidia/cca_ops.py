@@ -683,7 +683,8 @@ def cca_update_state(
 ) -> None:
     """Advance state once `cca_qkv` has read it: of the prefill requests, and of
     the decode requests unless `cca_qkv` committed them. With `checkpoint`,
-    store each prefill's state at its checkpoint offset in its checkpoint slot."""
+    also store each prefill's state at its checkpoint offset (none at 0) in the
+    checkpoint's slot."""
     num_upd_decodes = 0 if decodes_committed else num_decodes
     num_prefills = 0 if query_start_loc_p is None else query_start_loc_p.shape[0] - 1
     if num_upd_decodes + num_prefills == 0:
