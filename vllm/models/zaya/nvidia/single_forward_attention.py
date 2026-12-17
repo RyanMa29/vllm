@@ -6,13 +6,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm._xpu_ops import xpu_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import tl, triton
 
 from .attention_ops import _paged_cache, _quantize_query, _scheduled_attention
 from .canvas import ZayaCanvas
-from .flash_attn import flash_attn
 
 if TYPE_CHECKING:
     from .attention import ZayaAttention
@@ -106,8 +106,8 @@ def _canvas_attention(
     """Canvas rows attend to their request's cached tokens through its anchor
     and, bidirectionally, to their own canvas; the two parts merge by LSE."""
     canvas: ZayaCanvas = attention.canvas  # type: ignore[assignment]
-    layer, key_cache, value_cache, descales = _paged_cache(attention, canvas.num_reqs)
-    context, context_lse = flash_attn(
+    _, layer, key_cache, value_cache, descales = _paged_cache(attention)
+    context, context_lse = xpu_ops.flash_attn_varlen_func(
         q=_quantize_query(layer, query),
         k=key_cache,
         v=value_cache,

@@ -46,6 +46,31 @@ def _scaled_residual_rms_norm_kernel(
     tl.store(out_ptr + row * N + cols, out, mask=mask)
 
 
+def _scaled_residual_rms_norm(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    params: list[torch.Tensor],
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    num_tokens, hidden_size = residual.shape
+    out = residual.new_empty(num_tokens, hidden_size, dtype=hidden_states.dtype)
+    residual_out = torch.empty_like(residual)
+    if num_tokens:
+        _scaled_residual_rms_norm_kernel[(num_tokens,)](
+            hidden_states,
+            residual,
+            *params,
+            out,
+            residual_out,
+            eps,
+            N=hidden_size,
+            BLOCK_N=triton.next_power_of_2(hidden_size),
+            STRIDE_X=hidden_states.stride(0),
+            num_warps=16,
+        )
+    return out, residual_out
+
+
 def _zaya_scaled_residual_rms_norm(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
@@ -56,27 +81,8 @@ def _zaya_scaled_residual_rms_norm(
     weight: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    num_tokens, hidden_size = residual.shape
-    out = residual.new_empty(num_tokens, hidden_size, dtype=hidden_states.dtype)
-    residual_out = torch.empty_like(residual)
-    if num_tokens:
-        _scaled_residual_rms_norm_kernel[(num_tokens,)](
-            hidden_states,
-            residual,
-            hidden_states_bias,
-            hidden_states_scale,
-            residual_bias,
-            residual_scale,
-            weight,
-            out,
-            residual_out,
-            eps,
-            N=hidden_size,
-            BLOCK_N=triton.next_power_of_2(hidden_size),
-            STRIDE_X=hidden_states.stride(0),
-            num_warps=16,
-        )
-    return out, residual_out
+    params = [hidden_states_bias, hidden_states_scale, residual_bias, residual_scale]
+    return _scaled_residual_rms_norm(hidden_states, residual, [*params, weight], eps)
 
 
 def _zaya_scaled_residual_rms_norm_fake(

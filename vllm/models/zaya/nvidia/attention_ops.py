@@ -30,13 +30,16 @@ def _quantize_query(attn: Attention, query: torch.Tensor) -> torch.Tensor:
     return query
 
 
-def _paged_cache(attention: "ZayaAttention", num_reqs: int):
-    """Return the attention layer, key/value cache views and FP8 descales."""
-    _, layer, kv_cache, _ = get_attention_context(attention.attn.layer_name)
+def _paged_cache(attention: "ZayaAttention"):
+    """The layer's metadata, layer, key and value caches and FP8 descales."""
+    metadata, layer, kv_cache, _ = get_attention_context(attention.attn.layer_name)
+    # The request count only sizes FP8 descales (AR layers have no canvas)
+    canvas = attention.canvas
+    num_reqs = canvas.num_reqs if canvas is not None else 0
     key_cache, value_cache, descales = _cache_views(
         attention, layer, kv_cache, num_reqs
     )
-    return layer, key_cache, value_cache, descales
+    return metadata, layer, key_cache, value_cache, descales
 
 
 def _cache_views(attention: "ZayaAttention", layer, kv_cache, num_reqs: int):

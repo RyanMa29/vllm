@@ -269,6 +269,7 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             ),
             "_draft_state_indices": torch.zeros(max_reqs, dtype=torch.int32),
             "_draft_context_lens": torch.zeros(max_reqs, dtype=torch.int32),
+            "_canvas_stage_context_lens": torch.empty(max_reqs, dtype=torch.int32),
             # Graphs replay on fixed input addresses
             "_canvas_input_ids": torch.zeros(max_tokens, dtype=torch.int32),
             "_canvas_positions": torch.zeros(max_tokens, dtype=torch.int64),
@@ -277,8 +278,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         for name, tensor in buffers.items():
             self.register_buffer(name, tensor, persistent=False)
         self._draft_block_table: torch.Tensor | None = None
-        # Scratch buffers for decode-only canvas staging.
-        self._canvas_stage_context_lens: torch.Tensor | None = None
 
     def _stage_canvas(
         self, input_ids: torch.Tensor, positions: torch.Tensor
@@ -375,10 +374,6 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         if self._draft_block_table is None:
             self._draft_block_table = attn.block_table.new_zeros(
                 self._draft_state_indices.shape[0], attn.block_table.shape[1]
-            )
-        if self._canvas_stage_context_lens is None:
-            self._canvas_stage_context_lens = torch.empty_like(
-                self._draft_state_indices
             )
         query_start_loc = attn.query_start_loc[: num_reqs + 1]
         block_table = attn.block_table[:num_reqs]
